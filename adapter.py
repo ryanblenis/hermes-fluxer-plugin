@@ -466,6 +466,33 @@ def _extension_for_attachment(att: Dict[str, Any], content_type: str, default: s
     return default
 
 
+_ANSWERABLE_MESSAGE_TYPES = frozenset({0, 19})  # DEFAULT, REPLY
+_ANSWERABLE_MESSAGE_TYPE_NAMES = frozenset({"", "default", "reply"})
+
+
+def _is_platform_system_message(data: Dict[str, Any]) -> bool:
+    """True for a Fluxer platform notice that arrives as a MESSAGE_CREATE.
+
+    ``type: 18`` is the THREAD_CREATED notice: Fluxer posts it in the parent
+    channel, puts the new thread's name in ``content`` and attributes it to the
+    human who created the thread. Nothing else in the payload marks it as a
+    notice, so a turn started from one answers a thread name the person never
+    typed. Only ordinary messages and replies are answerable; every other type is
+    a platform event (join, pin, call, thread-created, ...).
+    """
+    raw = data.get("type")
+    if raw is None:
+        return False
+    if isinstance(raw, str):
+        return raw.strip().lower() not in _ANSWERABLE_MESSAGE_TYPE_NAMES
+    try:
+        return int(raw) not in _ANSWERABLE_MESSAGE_TYPES
+    except (TypeError, ValueError):
+        # An unrecognised shape is a platform event of some kind, never a message
+        # a person composed. Answering it would be the bug this guards.
+        return True
+
+
 def _message_type_for_media(media_types: List[str]) -> MessageType:
     if not media_types:
         return MessageType.TEXT
@@ -5696,6 +5723,15 @@ class FluxerAdapter(BasePlatformAdapter):
             return
         if not self._interaction_user_allowed(author_id):
             logger.info("Fluxer ignoring message from non-allowed user %s", author_id)
+            return
+
+        if _is_platform_system_message(data):
+            # e.g. type 18 THREAD_CREATED: the parent channel gets a notice whose
+            # content is the new thread's name. It is attributed to the human, but
+            # they never wrote it — answering it would reply about a thread name.
+            logger.debug(
+                "Fluxer ignoring platform system message type=%s id=%s", data.get("type"), msg_id
+            )
             return
 
         text = data.get("content") or ""
