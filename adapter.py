@@ -615,6 +615,13 @@ _TITLE_RENAME_MAX_PENDING = 64
 # thread it opens mid-flight, and the indicator has to move with it.
 _TYPING_REFRESH_SECONDS = 8.0
 
+# Hermes' keep-alive calls ``send_typing`` every 2s for as long as a turn runs, so
+# a live indicator is never this quiet. A loop that stops hearing beats belongs to
+# a turn that has already ended: it stops instead of refreshing that channel
+# forever (a per-turn arm whose matching stop never arrives is the leak this
+# guards). Comfortably above one refresh so a slow tick cannot expire it.
+_TYPING_STALE_SECONDS = 12.0
+
 # Adapters that are currently connected, so the process-wide plugin hooks can find
 # the instance that owns a chat.
 _LIVE_ADAPTERS: "weakref.WeakSet[FluxerAdapter]" = weakref.WeakSet()
@@ -674,6 +681,28 @@ def _is_unknown_message_error(exc: BaseException) -> bool:
     status = getattr(response, "status_code", None)
     body = str(getattr(response, "text", "") or "").lower()
     return status == 404 and ("unknown message" in body or "unknown_message" in body)
+
+
+def _is_unrepliable_reference_error(exc: BaseException) -> bool:
+    """True when Fluxer refused the ``message_reference`` itself, not the message.
+
+    Fluxer answers a reference to a system message with
+    ``400 CANNOT_REPLY_TO_SYSTEM_MESSAGE``. That is the ordinary shape when a
+    thread is started off a channel message and the reply anchors on the
+    platform's thread-starter: nothing in the text is wrong, only the link. The
+    caller retries in the SAME container without the reference instead of failing
+    a delivery the ledger would replay later under a "Recovered reply" marker.
+    """
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status not in (400, 422):
+        return False
+    body = str(getattr(response, "text", "") or "").lower()
+    if "cannot_reply_to_system_message" in body:
+        return True
+    # Any other 4xx that names message_reference as the rejected form field: the
+    # reference is the only thing to drop, so the same retry is correct.
+    return '"path":"message_reference"' in body.replace(" ", "")
 
 
 def _is_body_rejection(exc: BaseException) -> bool:
@@ -1648,7 +1677,15 @@ class FluxerAdapter(BasePlatformAdapter):
         self._session_db_lock = threading.Lock()
         self._session_db_off = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._typing_tasks: Dict[tuple[str, str], asyncio.Task] = {}
+        # One typing loop per CHAT (not per turn): Hermes refreshes with
+        # ``send_typing`` from several lanes and only guarantees a matching
+        # ``stop_typing`` for its own keep-alive, so a per-turn key left orphaned
+        # loops refreshing a channel forever. See ``send_typing``.
+        self._typing_tasks: Dict[str, asyncio.Task] = {}
+        # Last keep-alive beat per chat. The loop stops itself when no beat has
+        # arrived for ``_TYPING_STALE_SECONDS``, so an arm whose stop never comes
+        # cannot outlive the turn that asked for it.
+        self._typing_beats: Dict[str, float] = {}
         self._pending_exec_approvals: Dict[str, Dict[str, Any]] = {}
         self._pending_component_actions: Dict[str, Dict[str, Any]] = {}
         self._pending_reaction_actions: Dict[str, Dict[str, Any]] = {}
@@ -1720,6 +1757,7 @@ class FluxerAdapter(BasePlatformAdapter):
         tasks = [*self._title_tasks.values(), *self._typing_tasks.values()]
         self._title_tasks.clear()
         self._typing_tasks.clear()
+        self._typing_beats.clear()
         tasks.extend(task for task in (self._reconnect_task, self._watchdog_task) if task is not None)
         self._reconnect_task = None
         self._watchdog_task = None
@@ -2167,14 +2205,19 @@ class FluxerAdapter(BasePlatformAdapter):
                 try:
                     return await self._request("POST", url, json=body)
                 except Exception as exc:
+                    unknown_reference = _is_unknown_message_error(exc)
                     if not (
                         reference_ok
-                        and _is_unknown_message_error(exc)
+                        and (unknown_reference or _is_unrepliable_reference_error(exc))
                         and "message_reference" in body
                     ):
                         raise
                     reference_ok = False
-                    logger.info('Fluxer message reference is unknown; retrying in the same container without it')
+                    logger.info(
+                        'Fluxer message reference rejected (%s); retrying in the same '
+                        'container without it',
+                        'unknown message' if unknown_reference else 'unrepliable',
+                    )
                     # Rebuild rather than mutate in place: the dict was already
                     # handed to a request. Later split chunks are built from the
                     # shared payload, so the reference is dropped there too.
@@ -4016,18 +4059,27 @@ class FluxerAdapter(BasePlatformAdapter):
         return True
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
-        """Start a persistent Fluxer typing indicator loop.
+        """Start (or keep alive) the Fluxer typing indicator for one chat.
 
         Fluxer typing indicators expire after a short window. Hermes calls
-        ``send_typing`` when a turn starts, so keep refreshing until the runner
-        calls ``stop_typing`` after the final response. This preserves a
-        clean typing-only "I am working" mode when ``display.tool_progress`` is
-        set to ``off``.
+        ``send_typing`` when a turn starts and again every ~2s while it runs, so
+        this arm is idempotent per chat and each call is a keep-alive beat. The
+        loop refreshes until ``stop_typing`` after the final response — or until
+        the beats stop, which is what keeps a lane that arms typing without a
+        matching stop (a queued follow-up, a progress bubble restoring its
+        indicator, a turn whose container moved) from typing in that channel
+        forever.
         """
-        chat_key = self._turn_key(chat_id, metadata=metadata)
         self._pin_turn_anchor(chat_id, metadata)
-        if chat_key in self._typing_tasks:
+        chat_key = str(chat_id or "")
+        if not chat_key:
             return
+        self._typing_beats[chat_key] = time.monotonic()
+        live = self._typing_tasks.get(chat_key)
+        if live is not None and not live.done():
+            return
+        if live is not None:  # a loop that exited without its own cleanup
+            self._typing_tasks.pop(chat_key, None)
         # The indicator belongs to the container the turn delivers into, so resolve
         # it through the same resolver as delivery -- opening the prospective thread
         # if it does not exist yet, rather than refreshing the parent channel.
@@ -4038,10 +4090,21 @@ class FluxerAdapter(BasePlatformAdapter):
         # tick, so a long turn does not flood the gateway log.
         logger.info('Fluxer typing indicator armed for %s', "the turn's own chat" if str(target) == str(chat_id) else "a routed container")
 
+        def _still_wanted() -> bool:
+            """A paused chat (final delivery, approval wait) shows nothing; and a
+            chat with no fresh beat has no running turn left to indicate."""
+            if chat_key in getattr(self, "_typing_paused", ()):
+                return False
+            beat = self._typing_beats.get(chat_key)
+            return beat is not None and (time.monotonic() - beat) <= _TYPING_STALE_SECONDS
+
         async def _typing_loop() -> None:
             nonlocal target
             try:
                 while True:
+                    if not _still_wanted():
+                        logger.info("Fluxer typing indicator retired: the turn that armed it is no longer running")
+                        return
                     try:
                         await self._request("POST", f"/channels/{_quote_id(target)}/typing", json={})
                     except asyncio.CancelledError:
@@ -4065,14 +4128,22 @@ class FluxerAdapter(BasePlatformAdapter):
             except asyncio.CancelledError:
                 pass
             finally:
-                self._typing_tasks.pop(chat_key, None)
+                # Only the loop that is still the chat's owner may clear the slot: a
+                # stop followed by a fresh arm installs a new task here, and an older
+                # task's exit must not unregister it (that orphan refreshed forever).
+                if self._typing_tasks.get(chat_key) is asyncio.current_task():
+                    self._typing_tasks.pop(chat_key, None)
+                    self._typing_beats.pop(chat_key, None)
 
         self._typing_tasks[chat_key] = asyncio.create_task(_typing_loop(), name=f"fluxer-typing-{chat_key}")
 
     async def stop_typing(self, chat_id: str, metadata=None) -> None:
-        chat_key = self._turn_key(chat_id, metadata=metadata)
-        # Typing can stop before trailing output; only delivery completion
-        # releases ownership. One user's stop cannot cancel another user's loop.
+        chat_key = str(chat_id or "")
+        # Keyed on the chat, not on this turn: one lane's arm and another lane's
+        # stop are the same indicator, and whichever arrives must be able to clear
+        # it. Typing can stop before trailing output; only delivery completion
+        # releases ownership. A concurrent turn re-arms on its next keep-alive.
+        self._typing_beats.pop(chat_key, None)
         task = self._typing_tasks.pop(chat_key, None)
         if task and not task.done():
             task.cancel()
@@ -4234,11 +4305,11 @@ class FluxerAdapter(BasePlatformAdapter):
                 except Exception as exc:
                     if (
                         attempt == 0
-                        and _is_unknown_message_error(exc)
+                        and (_is_unknown_message_error(exc) or _is_unrepliable_reference_error(exc))
                         and "message_reference" in payload
                     ):
                         logger.info(
-                            "Fluxer message reference %s is unknown; retrying upload in %s without it",
+                            "Fluxer message reference %s was rejected; retrying upload in %s without it",
                             reply_to,
                             target_chat_id,
                         )
