@@ -84,6 +84,9 @@ _DEFAULT_BASE_URL = "https://api.fluxer.app/v1"
 _GATEWAY_VERSION = 1
 _VOICE_STATE_UPDATE_OPCODE = 4
 _VOICE_MESSAGE_FLAG = 1 << 13
+# Message flag: render without push/notification. Used for progress/heartbeat
+# bubbles so a long turn does not buzz a phone for "⏳ Working — 3 min".
+_SUPPRESS_NOTIFICATIONS_FLAG = 1 << 12
 
 # Reaction-answerable decisions: choice prompts expose 1-4 keycap reactions, and a keycap
 # reaction on any bot message in a DM is forwarded to the agent as a synthetic user message.
@@ -1985,6 +1988,30 @@ class FluxerAdapter(BasePlatformAdapter):
             parse.append("users")
         return {"parse": parse, "replied_user": self._allow_mention_replied_user}
 
+    def _is_status_text(self, text: str) -> bool:
+        """Progress/status bubbles are chat noise, not answers.
+
+        The heartbeat ("⏳ Working — N min …"), busy acks and "still working"
+        notices exist so a long turn is not silent; they should not buzz a phone.
+        """
+        return bool(re.match(
+            r"^\s*(?:⏳|Working\b|Still working\b|Interrupting current task\b)",
+            text or "",
+        ))
+
+    def _apply_silence(self, payload: Dict[str, Any], content: str,
+                       metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Add SUPPRESS_NOTIFICATIONS (4096) to a status bubble.
+
+        Edits never notify, so this only matters for the first send of a bubble.
+        """
+        meta = metadata or {}
+        if meta.get("silent") or meta.get("suppress_notifications") or self._is_status_text(content):
+            merged = dict(payload)
+            merged["flags"] = int(merged.get("flags") or 0) | _SUPPRESS_NOTIFICATIONS_FLAG
+            return merged
+        return payload
+
     def _outbound_message_payload(self, content: str, **extra: Any) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "content": self._sanitize_outbound_mentions(content),
@@ -2198,6 +2225,7 @@ class FluxerAdapter(BasePlatformAdapter):
             # thread_id wins, then opt-in thread replies may start a thread from
             # the triggering message, then the channel itself.
             target_chat_id, payload, auto_thread_id = await self._resolve_outbound_target(chat_id, reply_to, metadata)
+            payload = self._apply_silence(payload, content, metadata)
             self._known_channel_ids.add(str(target_chat_id))
             embeds = (
                 self._normalize_outbound_embeds((metadata or {}).get("embeds"))
