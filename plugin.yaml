@@ -39,6 +39,10 @@ optional_env:
     description: "Comma-separated Fluxer user IDs allowed to talk to the bot"
     prompt: "Allowed Fluxer user IDs"
     password: false
+  - name: FLUXER_USER_LABELS
+    description: "Comma-separated user ID to name map for prompt identity, e.g. 123=Alice,456=Bob. Keyed by the immutable account ID; unmapped accounts appear as 'unknown user (ID ...)'. Prefix a key with host/ to scope it to one instance."
+    prompt: "User ID to name map"
+    password: false
   - name: FLUXER_ALLOW_ALL_USERS
     description: "Allow any Fluxer user to talk to the bot"
     prompt: "Allow all Fluxer users? (true/false)"

@@ -391,6 +391,68 @@ def _author_name(author: Dict[str, Any]) -> Optional[str]:
     )
 
 
+def _parse_user_labels(raw: Any) -> Dict[str, str]:
+    """Normalize ``user_labels`` config into ``{id_or_host/id: label}``.
+
+    Accepts a mapping (config.yaml) or the environment form
+    ``"id=Label,id=Label"``. YAML parses a bare numeric key as an integer, so
+    every key is stringified before use. Labels are whitespace-collapsed so a
+    configured value can never splice newlines into the system prompt.
+    """
+    pairs: list[tuple[Any, Any]] = []
+    if isinstance(raw, dict):
+        pairs = list(raw.items())
+    elif isinstance(raw, str):
+        for chunk in raw.split(","):
+            key, sep, value = chunk.partition("=")
+            if sep:
+                pairs.append((key, value))
+    labels: Dict[str, str] = {}
+    for key, value in pairs:
+        key_text = str(key).strip()
+        label = " ".join(str(value).split())
+        if key_text and label:
+            labels[key_text] = label
+    return labels
+
+
+def _identity_label(
+    author: Any,
+    labels: Dict[str, str],
+    *,
+    instance: str = "",
+) -> str:
+    """Resolve a prompt-visible name from the account ID, never from a name.
+
+    Fluxer's ``username``, ``discriminator`` and ``global_name`` are all
+    user-mutable, and a guild ``nick`` is a fourth name layer. Only the account
+    snowflake is stable, so the label map is keyed by ID (optionally by
+    ``host/id`` for a deployment that talks to more than one instance).
+
+    Unknown human accounts fail closed to ``unknown user (ID ...)`` instead of a
+    display name the account controls, so an unmapped member can never inherit
+    someone else's label. Bot/system authors, and any deployment with no map
+    configured at all, return ``""``; callers keep their previous handling then.
+    """
+    if not isinstance(author, dict):
+        return ""
+    uid = str(author.get("id") or "").strip()
+    if not uid.isdigit():
+        # Fluxer user IDs are decimal snowflakes. A non-numeric value is not a
+        # real account ID, so refuse to splice it into the prompt.
+        return ""
+    if author.get("bot") or author.get("system"):
+        return ""
+    if not labels:
+        return ""
+    known = labels.get(f"{instance}/{uid}") if instance else None
+    if not known:
+        known = labels.get(uid)
+    if known:
+        return known
+    return f"unknown user (ID {uid})"
+
+
 def _chat_type(raw: Any) -> str:
     if isinstance(raw, str):
         lowered = raw.lower()
@@ -1439,6 +1501,12 @@ class FluxerAdapter(BasePlatformAdapter):
             _fluxer_env("FLUXER_BASE_URL") or extra.get("base_url") or _DEFAULT_BASE_URL
         )
         self.api_base_url = _api_base(self.base_url)
+        self._instance_host = urlparse(self.api_base_url).netloc.lower()
+        self._user_labels = _parse_user_labels(
+            _fluxer_env("FLUXER_USER_LABELS") or extra.get("user_labels")
+        )
+        if self._user_labels:
+            logger.info("Fluxer prompt identity: %d account label(s) configured", len(self._user_labels))
         self.bot_token = (
             _fluxer_env("FLUXER_BOT_TOKEN") or extra.get("bot_token") or ""
         ).strip()
@@ -2484,6 +2552,20 @@ class FluxerAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.warning("Fluxer slash confirm prompt failed: %s", exc)
             return SendResult(success=False, error=str(exc), retryable=True)
+
+    def _identity_name(self, author: Any) -> Optional[str]:
+        """Prompt-visible name for an author, resolved from the account ID.
+
+        The ID is the only identifier Fluxer does not let the account change, so
+        a rename (username, discriminator, global name or guild nickname) cannot
+        change who the agent believes it is talking to. Unknown IDs fail closed
+        inside :func:`_identity_label`; this wrapper only falls back for authors
+        with no ID or bot/system accounts.
+        """
+        return (
+            _identity_label(author, self._user_labels, instance=self._instance_host)
+            or _author_name(author)
+        )
 
     def _interaction_user_allowed(self, user_id: str) -> bool:
         if not user_id:
@@ -5282,9 +5364,10 @@ class FluxerAdapter(BasePlatformAdapter):
                 return
             excerpt = " ".join(str(_message_content(message) or "").split())[:600]
             display_name = str(user.get("username") or user.get("global_name") or user_id)
+            identity_name = self._identity_name(user) or display_name
             synthetic_id = f"reaction-answer-{message_id}-{emoji[0]}-{user_id}-{time.time_ns()}"
             text = (
-                f"[reaction answer] {display_name} reacted {digit}\u20e3 to a message from me "
+                f"[reaction answer] {identity_name} reacted {digit}\u20e3 to a message from me "
                 f"in this chat (message {message_id}). That message said:\n> {excerpt}\n\n"
                 "Treat the reaction as their answer or selection for that prompt."
             )
@@ -5293,7 +5376,7 @@ class FluxerAdapter(BasePlatformAdapter):
                 chat_name=None,
                 chat_type="dm",
                 user_id=user_id,
-                user_name=display_name,
+                user_name=identity_name,
                 guild_id=None,
                 message_id=synthetic_id,
             )
@@ -5495,7 +5578,7 @@ class FluxerAdapter(BasePlatformAdapter):
             chat_name=channel.get("name"),
             chat_type=source_chat_type,
             user_id=user_id or None,
-            user_name=_author_name(user),
+            user_name=self._identity_name(user),
             guild_id=data.get("guild_id"),
             parent_chat_id=parent_chat_id,
             message_id=str(data.get("id") or "") or None,
@@ -5833,7 +5916,7 @@ class FluxerAdapter(BasePlatformAdapter):
             chat_name=(data.get("channel") or {}).get("name"),
             chat_type=source_chat_type,
             user_id=author_id or None,
-            user_name=_author_name(author),
+            user_name=self._identity_name(author),
             guild_id=data.get("guild_id"),
             parent_chat_id=parent_chat_id,
             message_id=msg_id or None,
