@@ -1785,6 +1785,12 @@ class FluxerAdapter(BasePlatformAdapter):
         # cannot outlive the turn that asked for it.
         self._typing_beats: Dict[str, float] = {}
         self._pending_exec_approvals: Dict[str, Dict[str, Any]] = {}
+        # Chats with an approval prompt outstanding. The typing loop treats a
+        # hold as a live turn: the agent lane is blocked inside the approval
+        # wait, so no keep-alive beat arrives while the user is deciding, and a
+        # beat-only indicator retires ~12s in — exactly when the silence is
+        # longest and most misleading.
+        self._approval_chats: set[str] = set()
         self._pending_component_actions: Dict[str, Dict[str, Any]] = {}
         self._pending_reaction_actions: Dict[str, Dict[str, Any]] = {}
         self._pending_clarify_cards: Dict[str, Dict[str, Any]] = {}
@@ -2466,12 +2472,29 @@ class FluxerAdapter(BasePlatformAdapter):
 
             pending = {
                 "session_key": session_key,
+                "chat_id": str(chat_id),
                 "channel_id": target_id,
                 "created_at": time.time(),
                 "content": content,
                 "resolved": False,
+                "components_enabled": bool(components_enabled),
             }
             self._pending_exec_approvals[message_id] = pending
+            # The agent lane is blocked until this is answered, so the chat keeps
+            # its typing indicator for the length of the wait. Arm here as well:
+            # by the time the prompt goes out the turn's loop may already have
+            # retired for want of a beat.
+            self._approval_chats.add(str(chat_id))
+            # Arm only when this adapter owns the running loop (a connected
+            # gateway). Off-loop callers and unit tests still get the hold, and
+            # any keep-alive tick that arrives refreshes it; what they must not
+            # get is a background task nobody would ever stop.
+            loop = self._loop
+            if loop is not None and loop is asyncio.get_running_loop():
+                try:
+                    await self.send_typing(chat_id, metadata)
+                except Exception as exc:  # pragma: no cover - indicator is best effort
+                    logger.debug("Fluxer approval typing hold failed: %s", exc)
             if components_enabled:
                 self._register_component_actions(
                     component_actions,
@@ -4228,10 +4251,16 @@ class FluxerAdapter(BasePlatformAdapter):
         logger.info('Fluxer typing indicator armed for %s', "the turn's own chat" if str(target) == str(chat_id) else "a routed container")
 
         def _still_wanted() -> bool:
-            """A paused chat (final delivery, approval wait) shows nothing; and a
-            chat with no fresh beat has no running turn left to indicate."""
+            """A paused chat (final delivery) shows nothing; a chat with no fresh
+            beat has no running turn left to indicate; a chat holding an approval
+            is blocked on a human and must keep indicating."""
             if chat_key in getattr(self, "_typing_paused", ()):
                 return False
+            if chat_key in self._approval_chats:
+                # Refresh the beat so releasing the hold retires the loop on its
+                # next check instead of after another stale window.
+                self._typing_beats[chat_key] = time.monotonic()
+                return True
             beat = self._typing_beats.get(chat_key)
             return beat is not None and (time.monotonic() - beat) <= _TYPING_STALE_SECONDS
 
@@ -5466,8 +5495,11 @@ class FluxerAdapter(BasePlatformAdapter):
         if not pending or pending.get("resolved"):
             return
         pending["resolved"] = True
+        # The wait is over either way: release the typing hold this prompt owns.
+        self._approval_chats.discard(str(pending.get("chat_id") or ""))
         session_key = str(action.get("session_key") or pending.get("session_key") or "")
         choice = str(action.get("choice") or "deny")
+        count: Optional[int] = None
         try:
             from tools.approval import resolve_gateway_approval
 
@@ -5481,6 +5513,27 @@ class FluxerAdapter(BasePlatformAdapter):
         for rid, state in list(self._pending_reaction_actions.items()):
             if state.get("message_id") == message_id:
                 self._pending_reaction_actions.pop(rid, None)
+        if count == 0:
+            # Core had nothing pending: the wait expired before this tap, and the
+            # tool already returned without a decision. Saying "resolved" here
+            # would claim an approval that never happened.
+            expired_content = (
+                f"{pending.get('content') or 'Command approval required'}\n\n"
+                "Expired — this approval was already over; nothing was approved or denied."
+            )
+            try:
+                if interaction:
+                    await self._run_optional_ui(
+                        self._respond_to_interaction(interaction, content=expired_content, components=[])
+                    )
+                else:
+                    await self._run_optional_ui(
+                        self.edit_message(str(pending.get("channel_id") or action.get("channel_id") or ""),
+                                          message_id, expired_content)
+                    )
+            except Exception as exc:
+                logger.debug("Fluxer expired-approval response failed: %s", exc)
+            return
         label = {"once": "approved once", "session": "approved for session", "always": "approved permanently", "deny": "denied"}.get(choice, choice)
         resolved_content = f"{pending.get('content') or 'Command approval required'}\n\nResolved: {label} by <@{user_id}>."
         try:
@@ -5494,6 +5547,71 @@ class FluxerAdapter(BasePlatformAdapter):
                 )
         except Exception as exc:
             logger.debug("Fluxer approval resolution response failed: %s", exc)
+
+    def expire_exec_approvals(self, session_key: str, reason: str = "timeout") -> None:
+        """Close prompts whose approval wait ended without a decision.
+
+        Core fires ``post_approval_response`` with ``timeout``/``cancelled`` and
+        no message id, so every unresolved prompt for that session is closed
+        here: the message is edited to say nothing was decided, its buttons and
+        reactions stop resolving, and the chat's typing hold is released. Left
+        alone, a timed-out prompt stayed tappable and a later tap rewrote it to
+        "Resolved: approved once", which was never true, while the tool had
+        already returned a denial to the agent.
+        """
+        key = str(session_key or "")
+        if not key:
+            return
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        coro = self._expire_exec_approvals(key, str(reason or "timeout"))
+        try:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        except Exception as exc:  # pragma: no cover - loop shutting down
+            coro.close()
+            logger.debug("Fluxer approval expiry could not be scheduled (%s)", type(exc).__name__)
+
+    async def _expire_exec_approvals(self, session_key: str, reason: str) -> None:
+        stale = [
+            message_id
+            for message_id, pending in self._pending_exec_approvals.items()
+            if str(pending.get("session_key") or "") == session_key and not pending.get("resolved")
+        ]
+        for message_id in stale:
+            pending = self._pending_exec_approvals.pop(message_id, None) or {}
+            pending["resolved"] = True
+            self._approval_chats.discard(str(pending.get("chat_id") or ""))
+            for mapping in (self._pending_component_actions, self._pending_reaction_actions):
+                for key, state in list(mapping.items()):
+                    if state.get("message_id") == message_id:
+                        mapping.pop(key, None)
+            channel_id = str(pending.get("channel_id") or "")
+            if not channel_id:
+                continue
+            outcome = "timed out" if reason == "timeout" else "was withdrawn"
+            content = (
+                f"{pending.get('content') or 'Command approval required'}\n\n"
+                f"Expired — the approval {outcome}; nothing was approved."
+            )
+            await self._run_optional_ui(self.edit_message(channel_id, message_id, content))
+            if pending.get("components_enabled"):
+                try:
+                    await self._request(
+                        "PATCH",
+                        f"/channels/{_quote_id(channel_id)}/messages/{_quote_id(message_id)}",
+                        json={"components": []},
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Fluxer expired approval could not clear its buttons (%s)",
+                        type(exc).__name__,
+                    )
+        if stale:
+            logger.info(
+                "Fluxer expired %d approval prompt(s) after the wait ended (%s)",
+                len(stale), reason,
+            )
 
     async def _resolve_slash_confirm_action(self, action: Dict[str, Any], *, user_id: str, interaction: Optional[Dict[str, Any]] = None) -> None:
         session_key = str(action.get("session_key") or "")
@@ -6372,6 +6490,28 @@ def on_pre_command(
             logger.debug("Fluxer /title hook failed: %s", exc)
 
 
+def on_post_approval_response(
+    *, session_key: Optional[str] = None, choice: Optional[str] = None, **_ignored: Any,
+) -> None:
+    """Close approval prompts whose wait ended without a decision.
+
+    Observer-only: core has already handed the timeout/deny back to the tool by
+    the time this fires, so the plugin's only job is to stop showing a prompt
+    that can no longer do anything — ``timeout``, ``cancelled`` and
+    ``notify_failed`` all leave the agent with no decision.
+    """
+    if str(choice or "") not in {"timeout", "cancelled", "notify_failed"}:
+        return
+    key = str(session_key or "")
+    if not key:
+        return
+    for adapter in list(_LIVE_ADAPTERS):
+        try:
+            adapter.expire_exec_approvals(key, str(choice))
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("Fluxer approval expiry hook failed: %s", exc)
+
+
 def register(ctx) -> None:
     # ``/title`` sets the session title through the host's own command handler; the
     # observer below mirrors it onto the thread, so no host-side rename lane is needed.
@@ -6379,6 +6519,10 @@ def register(ctx) -> None:
         ctx.register_hook("pre_command", on_pre_command)
     except Exception as exc:  # pragma: no cover - older hosts
         logger.debug("Fluxer plugin could not register the pre_command hook: %s", exc)
+    try:
+        ctx.register_hook("post_approval_response", on_post_approval_response)
+    except Exception as exc:  # pragma: no cover - hosts without approval hooks
+        logger.debug("Fluxer plugin could not register the approval hook: %s", exc)
     ctx.register_platform(
         name="fluxer",
         label="Fluxer",

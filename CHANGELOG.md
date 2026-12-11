@@ -10,6 +10,22 @@ This project uses simple semantic versioning while the plugin is young:
 
 ## [Unreleased]
 
+## [0.6.0+local.2] - 2026-12-11
+
+### Fixed
+
+- An approval prompt no longer leaves the chat looking dead while it waits. The
+  agent lane is blocked inside the wait and cannot send keep-alive beats, so the
+  typing indicator retired about twelve seconds after the prompt and the chat sat
+  silent for the rest of the timeout. A prompt now holds the indicator for as
+  long as it is outstanding, and releasing it retires the indicator immediately.
+- A prompt whose wait ended without an answer is retired instead of staying
+  live-looking. `post_approval_response` (`timeout`/`cancelled`/`notify_failed`)
+  edits the message to say it expired, clears its buttons and reaction handlers,
+  and releases the typing hold. A tap that arrives after the wait is over now
+  reports "expired — nothing was approved or denied" rather than rewriting the
+  prompt to "Resolved: approved once", which claimed consent that never existed.
+
 ## [0.6.0+local.1] - 2026-12-11
 
 Local release on top of upstream 0.6.0 (`f7765e0`); the four commits
