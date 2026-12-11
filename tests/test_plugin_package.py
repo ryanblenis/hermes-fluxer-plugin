@@ -2986,14 +2986,25 @@ class _RestStatusError(Exception):
         self.response = _FakeHTTPResponse(status, text)
 
 
-async def _noop() -> None:
-    return None
+class _LiveTypingTask:
+    """Stands in for the chat's running typing loop.
 
+    ``send_typing`` keys its loop on the chat, so an entry that is still running
+    makes the call a keep-alive beat only: it pins the turn's anchor and touches
+    neither the request layer nor the loop. Awaitable/cancellable so a test that
+    stops typing can await it.
+    """
 
-def _completed_typing_task():
-    """A task that finishes at once, so send_typing pins the anchor without
-    starting a real typing loop against the mocked request layer."""
-    return asyncio.get_running_loop().create_task(_noop())
+    def done(self) -> bool:
+        return False
+
+    def cancel(self) -> None:
+        pass
+
+    def __await__(self):
+        if False:  # pragma: no cover - a coroutine-shaped awaitable
+            yield
+        return None
 
 
 @pytest.mark.asyncio
@@ -3001,7 +3012,7 @@ async def test_typing_pins_the_turn_anchor_before_the_turn_can_drift(monkeypatch
     monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
     adapter = _send_adapter(thread_reply_channels=["chan-1"])
     adapter._last_inbound_by_chat["chan-1"] = "user-msg-1"
-    adapter._typing_tasks[("chan-1", "user-msg-1")] = _completed_typing_task()
+    adapter._typing_tasks["chan-1"] = _LiveTypingTask()
 
     await adapter.send_typing("chan-1", metadata={"reply_to_message_id": "user-msg-1"})
     # Another accepted message arrives while this reply is still being produced.
@@ -3022,7 +3033,7 @@ async def test_typing_refreshes_do_not_move_the_turn_anchor(monkeypatch):
     monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
     adapter = _send_adapter(thread_reply_channels=["chan-1"])
     adapter._last_inbound_by_chat["chan-1"] = "user-msg-1"
-    adapter._typing_tasks[("chan-1", "user-msg-1")] = _completed_typing_task()
+    adapter._typing_tasks["chan-1"] = _LiveTypingTask()
     await adapter.send_typing("chan-1", metadata={"reply_to_message_id": "user-msg-1"})
 
     # A mid-turn resume (e.g. re-arming typing after a clarify prompt) must not
@@ -3038,7 +3049,7 @@ async def test_stop_typing_retains_anchor_for_trailing_delivery(monkeypatch):
     monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
     adapter = _send_adapter(thread_reply_channels=["chan-1"])
     adapter._last_inbound_by_chat["chan-1"] = "user-msg-1"
-    adapter._typing_tasks[("chan-1", "user-msg-1")] = _completed_typing_task()
+    adapter._typing_tasks["chan-1"] = _LiveTypingTask()
     await adapter.send_typing("chan-1", metadata={"reply_to_message_id": "user-msg-1"})
     await adapter.stop_typing("chan-1", metadata={"reply_to_message_id": "user-msg-1"})
 
@@ -3127,6 +3138,11 @@ async def test_a_non_missing_failure_is_not_redirected_to_the_channel(monkeypatc
 
 
 UNKNOWN_MESSAGE_BODY = '{"code":"UNKNOWN_MESSAGE","message":"Unknown Message"}'
+SYSTEM_MESSAGE_REFERENCE_BODY = (
+    '{"code":"INVALID_FORM_BODY","message":"Invalid form body.","errors":[{"path":'
+    '"message_reference","message":"You can\'t reply to a system message.",'
+    '"code":"CANNOT_REPLY_TO_SYSTEM_MESSAGE"}]}'
+)
 
 
 @pytest.mark.asyncio
@@ -3163,6 +3179,38 @@ async def test_an_unknown_reference_retries_in_the_same_thread_without_it(monkey
     assert "message_reference" not in calls[1].kwargs["json"]
     # The thread stays the destination, so later edits/typing do not escape it.
     assert adapter._destination_for_message("reply-1", "chan-1") == "thread-7"
+
+
+@pytest.mark.asyncio
+async def test_an_unrepliable_system_message_reference_retries_without_it(monkeypatch):
+    """A reply anchored on a platform system message must still be delivered.
+
+    Starting a thread off a channel message leaves the reply anchored on the
+    platform's thread-starter, and Fluxer answers that reference with
+    400 CANNOT_REPLY_TO_SYSTEM_MESSAGE. Retrying in the same container without
+    the reference keeps the reply immediate; failing instead costs a host-level
+    retry that lands minutes later under a "Recovered reply" marker.
+    """
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    adapter = _send_adapter()
+    adapter._request = AsyncMock(
+        side_effect=[
+            _RestStatusError(400, SYSTEM_MESSAGE_REFERENCE_BODY),
+            {"id": "reply-1"},
+        ]
+    )
+
+    result = await adapter.send("chan-1", "the reply", reply_to="system-msg")
+
+    assert result.success is True
+    assert result.message_id == "reply-1"
+    calls = adapter._request.await_args_list
+    assert [c.args for c in calls] == [
+        ("POST", "/channels/chan-1/messages"),
+        ("POST", "/channels/chan-1/messages"),
+    ]
+    assert calls[0].kwargs["json"]["message_reference"] == {"message_id": "system-msg"}
+    assert "message_reference" not in calls[1].kwargs["json"]
 
 
 @pytest.mark.asyncio
@@ -3576,8 +3624,8 @@ async def test_forgetting_a_thread_leaves_other_channels_anchors_alone(monkeypat
     adapter = _send_adapter(thread_reply_channels=["chan-1", "chan-2"])
     adapter._last_inbound_by_chat["chan-1"] = "user-msg-1"
     adapter._last_inbound_by_chat["chan-2"] = "user-msg-2"
-    adapter._typing_tasks[("chan-1", "user-msg-1")] = _completed_typing_task()
-    adapter._typing_tasks[("chan-2", "user-msg-2")] = _completed_typing_task()
+    adapter._typing_tasks["chan-1"] = _LiveTypingTask()
+    adapter._typing_tasks["chan-2"] = _LiveTypingTask()
     await adapter.send_typing("chan-1", metadata={"reply_to_message_id": "user-msg-1"})
     await adapter.send_typing("chan-2", metadata={"reply_to_message_id": "user-msg-2"})
     adapter._request = AsyncMock(side_effect=[{"id": "thread-1"}])
