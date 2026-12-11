@@ -10,6 +10,43 @@ This project uses simple semantic versioning while the plugin is young:
 
 ## [Unreleased]
 
+## [0.6.0+local.1] - 2026-12-11
+
+Local release on top of upstream 0.6.0 (`f7765e0`); the four commits
+recorded below are ours, not upstream's.
+
+### Added
+
+- Prompt identity resolves from the stable Fluxer account ID instead of a display
+  name. A `user_labels` map (or `FLUXER_USER_LABELS` in `id=Label` form,
+  optionally prefixed with `host/` for one instance) names each account; once a
+  map exists, an unmapped account appears as `unknown user (ID …)` rather than
+  whatever nickname it currently carries. Applies to messages, slash-command
+  interactions and reaction answers. With no map configured, the previous
+  display-name behaviour is unchanged.
+
+### Fixed
+
+- A typing indicator armed for a turn no longer outlives it. Indicators are kept
+  per chat with a keep-alive beat and stop themselves when the beats stop, so a
+  lane that arms typing without a matching stop can no longer leave an indicator
+  refreshing a channel forever.
+- A reply whose `message_reference` Fluxer refuses is delivered unlinked instead
+  of failing. `400 CANNOT_REPLY_TO_SYSTEM_MESSAGE` (the thread-starter case) now
+  drops the reference and retries in the same conversation, in the text and
+  upload paths alike; only `404 UNKNOWN_MESSAGE` used to retry, so the send
+  failed twice and was redelivered about 40 seconds later prefixed with
+  "Recovered reply".
+- Opening a thread off a message no longer provokes a reply in the parent
+  channel. Fluxer posts the new thread's name into the parent as a `type: 18`
+  notice authored by the person who opened the thread, and nothing else in the
+  payload marks it; only ordinary messages and replies (types 0 and 19) start a
+  turn now, and every other type is treated as a platform event.
+- Heartbeats and busy acknowledgements no longer buzz a phone. The first send of
+  a status-looking message sets `SUPPRESS_NOTIFICATIONS` (4096), so progress
+  chatter stays quiet while real replies keep normal notifications; edits were
+  already silent.
+
 ## [0.6.0] - 2026-11-03
 
 ### Added
