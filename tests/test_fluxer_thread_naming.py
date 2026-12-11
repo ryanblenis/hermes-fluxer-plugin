@@ -743,7 +743,7 @@ def test_the_pre_command_hook_is_a_no_op_without_a_loop(state_db):
     adapter.rename_thread_from_session_title("agent:main:fluxer:channel:chan-1:user-1", "Renamed by hand")
 
 
-def test_register_wires_the_pre_command_hook():
+def test_register_wires_the_hooks_it_observes():
     registered: list = []
 
     class Context:
@@ -756,7 +756,9 @@ def test_register_wires_the_pre_command_hook():
     ctx = Context()
     fluxer_adapter.register(ctx)
 
-    assert registered == [("pre_command", fluxer_adapter.on_pre_command)]
+    assert ("pre_command", fluxer_adapter.on_pre_command) in registered
+    # The approval hook closes prompts whose wait ended without a decision.
+    assert ("post_approval_response", fluxer_adapter.on_post_approval_response) in registered
 
 
 # ── rename ──────────────────────────────────────────────────────────────────────

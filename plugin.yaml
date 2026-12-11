@@ -1,7 +1,7 @@
 name: fluxer-platform
 label: Fluxer
 kind: platform
-version: 0.6.0+local.1
+version: 0.6.0+local.2
 description: >
   Fluxer gateway adapter for Hermes Agent. Native Fluxer integration using
   Fluxer's bot REST API for outbound messages, Gateway WebSocket events for
@@ -16,6 +16,7 @@ description: >
 author: Hermes Fluxer Plugin Contributors
 provides_hooks:
   - pre_command
+  - post_approval_response
 provides_tools:
   - flux_recall
   - flux_search
