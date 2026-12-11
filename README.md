@@ -130,6 +130,29 @@ FLUXER_ALLOW_ALL_USERS=true
 
 This is intentional. A chat bot connected to an agent can run tools, read configured context, and trigger approval flows. The safe default is silence until the operator explicitly chooses who may talk to it.
 
+### Stable prompt identity
+
+The allowlist decides *who may speak*. It does not tell the agent *which allowed person is speaking* — the prompt header otherwise carries whatever display name the account has set, and Fluxer lets an account change its username, discriminator, global name, and guild nickname.
+
+Map the immutable account ID to a name instead:
+
+```bash
+# id=Label pairs; IDs never change, names are only labels
+FLUXER_USER_LABELS=123456789012345678=Alice,234567890123456789=Bob
+```
+
+or in `config.yaml`:
+
+```yaml
+platforms:
+  fluxer:
+    user_labels:
+      "123456789012345678": Alice
+      "234567890123456789": Bob
+```
+
+Once a map is configured, an unmapped account appears as `unknown user (ID …)` rather than its display name, so a new member cannot rename themselves into someone else's identity. Prefix a key with `host/` (for example `api.fluxer.app/123…`) to scope it when one deployment talks to more than one instance. Leave the map unset to keep the previous display-name behaviour.
+
 Group channels are also quiet by default:
 
 ```bash
